@@ -1,2 +1,13 @@
-# TradeMaster-Journal
-A gamified Streamlit dashboard for tracking daily trading, visualizing equity curves, and completing dynamic profit quests.
+# TradeMaster Journal 📈
+
+A gamified trading journal built with Python and Streamlit. It tracks daily profit/loss, visualizes equity curves, and features an RPG-style quest system for hitting daily, weekly, and monthly targets.
+
+## Features
+* **Interactive Dashboard:** Tracks P/L, positive streaks, and trader rank.
+* **Quest System:** Set custom profit goals and claim rewards.
+* **Smart Goals:** Dynamically calculates daily targets based on account balance and recent performance.
+
+## How to Run Locally
+1. Clone the repository.
+2. Install dependencies: `pip install -r requirements.txt`
+3. Run the app: `streamlit run app.py`

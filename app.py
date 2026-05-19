@@ -6,31 +6,47 @@ import plotly.express as px
 import plotly.graph_objects as go # Added for the secondary line
 from streamlit_calendar import calendar
 
+
+DB_NAME = 'trading_journal.db'
+
+def run_query(query, params=()):
+    """Use this for writing data: INSERT, UPDATE, DELETE, CREATE TABLE"""
+    with sqlite3.connect(DB_NAME, check_same_thread=False) as conn:
+        conn.execute(query, params)
+        conn.commit()
+
+def fetch_data(query, params=()):
+    """Use this for reading raw data: SELECT"""
+    with sqlite3.connect(DB_NAME, check_same_thread=False) as conn:
+        cursor = conn.cursor()
+        cursor.execute(query, params)
+        return cursor.fetchall()
+
+def fetch_df(query, params=None):
+    """Use this for pulling data directly into a Pandas DataFrame"""
+    with sqlite3.connect(DB_NAME, check_same_thread=False) as conn:
+        return pd.read_sql(query, conn, params=params)
+
+
+
 # --- CONFIGURATION ---
 st.set_page_config(page_title="Gamified Trading Journal", layout="wide")
 
 # --- DATABASE SETUP ---
-conn = sqlite3.connect('trading_journal.db', check_same_thread=False)
-c = conn.cursor()
-
-c.execute('''CREATE TABLE IF NOT EXISTS trades 
+run_query('''CREATE TABLE IF NOT EXISTS trades 
              (date TEXT, symbol TEXT, pnl REAL, notes TEXT)''')
-c.execute('''CREATE TABLE IF NOT EXISTS balance_history 
+run_query('''CREATE TABLE IF NOT EXISTS balance_history 
              (date TEXT, type TEXT, amount REAL)''')
-# NEW: Table to store fixed goals
-c.execute('''CREATE TABLE IF NOT EXISTS goals 
+run_query('''CREATE TABLE IF NOT EXISTS goals 
              (period_start TEXT, period_type TEXT, target_amount REAL, 
               PRIMARY KEY (period_start, period_type))''')
-
-# --- NEW: Custom Rewards Table ---
-c.execute('''CREATE TABLE IF NOT EXISTS custom_goals 
+run_query('''CREATE TABLE IF NOT EXISTS custom_goals 
              (id INTEGER PRIMARY KEY AUTOINCREMENT, 
               date_created TEXT, 
               reason TEXT, 
               target_amount REAL,
               start_amount REAL, 
-              status TEXT)''') # status: 'ACTIVE' or 'COMPLETED'
-conn.commit()
+              status TEXT)''')
 
 # --- HELPER FUNCTIONS ---
 
@@ -47,12 +63,16 @@ def calculate_positive_streak(df_trades):
             break
     return streak
 
+
 def get_current_balance():
-    c.execute("SELECT SUM(amount) FROM balance_history")
-    deposits = c.fetchone()[0] or 0.0
-    c.execute("SELECT SUM(pnl) FROM trades")
-    pnl = c.fetchone()[0] or 0.0
+    # fetch_data returns a list of tuples, e.g., [(500.0,)]
+    dep_result = fetch_data("SELECT SUM(amount) FROM balance_history")
+    deposits = dep_result[0][0] if dep_result[0][0] else 0.0
+    pnl_result = fetch_data("SELECT SUM(pnl) FROM trades")
+    pnl = pnl_result[0][0] if pnl_result[0][0] else 0.0
+    
     return deposits + pnl
+
 
 def get_smart_daily_goal(balance, df_trades):
     # Base = 1% of Balance
@@ -72,50 +92,48 @@ def manage_goals(balance, df_trades):
     start_week = (today - datetime.timedelta(days=today.weekday())).strftime("%Y-%m-%d")
     start_month = today.replace(day=1).strftime("%Y-%m-%d")
     
-    # Calculate today's dynamic goal
     current_daily = get_smart_daily_goal(balance, df_trades)
     
     # 1. GET/SET WEEKLY GOAL
-    c.execute("SELECT target_amount FROM goals WHERE period_start = ? AND period_type = 'WEEKLY'", (start_week,))
-    res_w = c.fetchone()
+    res_w = fetch_data("SELECT target_amount FROM goals WHERE period_start = ? AND period_type = 'WEEKLY'", (start_week,))
     
     if res_w:
-        weekly_goal = res_w[0]
+        weekly_goal = res_w[0][0]
     else:
         weekly_goal = round(current_daily * 4, -1)
-        c.execute("INSERT INTO goals VALUES (?, ?, ?)", (start_week, 'WEEKLY', weekly_goal))
-        conn.commit()
+        run_query("INSERT INTO goals VALUES (?, ?, ?)", (start_week, 'WEEKLY', weekly_goal))
 
     # 2. GET/SET MONTHLY GOAL
-    c.execute("SELECT target_amount FROM goals WHERE period_start = ? AND period_type = 'MONTHLY'", (start_month,))
-    res_m = c.fetchone()
+    res_m = fetch_data("SELECT target_amount FROM goals WHERE period_start = ? AND period_type = 'MONTHLY'", (start_month,))
     
     if res_m:
-        monthly_goal = res_m[0]
+        monthly_goal = res_m[0][0]
     else:
         monthly_goal = round(current_daily * 16, -1)
-        c.execute("INSERT INTO goals VALUES (?, ?, ?)", (start_month, 'MONTHLY', monthly_goal))
-        conn.commit()
+        run_query("INSERT INTO goals VALUES (?, ?, ?)", (start_month, 'MONTHLY', monthly_goal))
         
     return int(current_daily), int(weekly_goal), int(monthly_goal)
 
 def get_equity_curve_data():
-    df_bal = pd.read_sql("SELECT date, amount FROM balance_history", conn)
-    df_trades = pd.read_sql("SELECT date, pnl as amount FROM trades", conn)
+    df_bal = fetch_df("SELECT date, amount FROM balance_history")
+    df_trades = fetch_df("SELECT date, pnl as amount FROM trades")
     
     if df_bal.empty and df_trades.empty: return pd.DataFrame()
 
     df_merged = pd.concat([df_bal, df_trades])
     df_merged['date'] = pd.to_datetime(df_merged['date'])
-    df_merged = df_merged.sort_values('date')
     
-    df_merged['equity'] = df_merged['amount'].cumsum()
+    # FIX: Group by date first to sum intra-day activity, then cumsum
+    df_daily = df_merged.groupby('date')['amount'].sum().reset_index()
+    df_daily = df_daily.sort_values('date')
+    df_daily['equity'] = df_daily['amount'].cumsum()
     
     # Resample to fill daily gaps, THEN filter out weekends
-    df_daily = df_merged.set_index('date').resample('D').last().ffill().reset_index()
-    df_daily = df_daily[df_daily['date'].dt.dayofweek < 5] # < 5 means Mon(0) to Fri(4)
+    df_daily = df_daily.set_index('date').resample('D').last().ffill().reset_index()
+    df_daily = df_daily[df_daily['date'].dt.dayofweek < 5] 
     
     return df_daily
+
 def get_rank_data(total_pnl):
     # Extended Rank List with Market Terminology
     ranks = [
@@ -161,32 +179,26 @@ def get_rank_data(total_pnl):
 
 def check_and_promote_goal():
     # 1. Check how many are currently active
-    with sqlite3.connect('trading_journal.db', check_same_thread=False) as conn_p:
-        cursor = conn_p.cursor()
-        cursor.execute("SELECT COUNT(*) FROM custom_goals WHERE status = 'ACTIVE'")
-        active_count = cursor.fetchone()[0]
+    res = fetch_data("SELECT COUNT(*) FROM custom_goals WHERE status = 'ACTIVE'")
+    active_count = res[0][0]
+    
+    # 2. If we have space (less than 3)
+    if active_count < 3:
+        # Find the oldest goal in the QUEUE
+        next_goal = fetch_data("SELECT id FROM custom_goals WHERE status = 'QUEUED' ORDER BY id ASC LIMIT 1")
         
-        # 2. If we have space (less than 3)
-        if active_count < 3:
-            # Find the oldest goal in the QUEUE
-            cursor.execute("SELECT id FROM custom_goals WHERE status = 'QUEUED' ORDER BY id ASC LIMIT 1")
-            next_goal = cursor.fetchone()
-            
-            if next_goal:
-                # Promote it to ACTIVE
-                goal_id = next_goal[0]
-                cursor.execute("UPDATE custom_goals SET status = 'ACTIVE' WHERE id = ?", (goal_id,))
-                conn_p.commit()
-                return True
+        if next_goal:
+            # Promote it to ACTIVE
+            goal_id = next_goal[0][0]
+            run_query("UPDATE custom_goals SET status = 'ACTIVE' WHERE id = ?", (goal_id,))
+            return True
     return False
+
 
 @st.dialog("📝 Log Trade")
 def log_trade_dialog():
-    # Use a fresh connection for reading symbols to avoid conflicts
-    with sqlite3.connect('trading_journal.db', check_same_thread=False) as conn_read:
-        cursor = conn_read.cursor()
-        cursor.execute("SELECT DISTINCT symbol FROM trades")
-        prev_symbols = [r[0] for r in cursor.fetchall()]
+    prev_symbols_data = fetch_data("SELECT DISTINCT symbol FROM trades")
+    prev_symbols = [r[0] for r in prev_symbols_data]
 
     with st.form("trade_form"):
         date = st.date_input("Date", datetime.date.today())
@@ -199,11 +211,7 @@ def log_trade_dialog():
         
         if st.form_submit_button("Save"):
             try:
-                # SAFE WRITE CONNECTION
-                with sqlite3.connect('trading_journal.db', check_same_thread=False) as conn_write:
-                    conn_write.execute("INSERT INTO trades VALUES (?,?,?,?)", 
-                                     (str(date), sym, pnl, notes))
-                    conn_write.commit()
+                run_query("INSERT INTO trades VALUES (?,?,?,?)", (str(date), sym, pnl, notes))
                 st.rerun()
             except Exception as e:
                 st.error(f"Error saving: {e}")
@@ -218,23 +226,17 @@ def wallet_dialog():
         if st.form_submit_button("Process"):
             try:
                 v = a if t=="Deposit" else -a
+                # 1. Log the deposit/withdrawal
+                run_query("INSERT INTO balance_history VALUES (?,?,?)", (str(d), t, v))
                 
-                # SAFE WRITE CONNECTION
-                with sqlite3.connect('trading_journal.db', check_same_thread=False) as conn_wallet:
-                    # 1. Log the deposit/withdrawal
-                    conn_wallet.execute("INSERT INTO balance_history VALUES (?,?,?)", 
-                                      (str(d), t, v))
-                    
-                    # 2. FIX: Shift the goalposts for Active and Queued goals
-                    # Adding 'v' shifts the amounts up for deposits, and down for withdrawals
-                    conn_wallet.execute("""
-                        UPDATE custom_goals 
-                        SET target_amount = target_amount + ?, 
-                            start_amount = start_amount + ? 
-                        WHERE status IN ('ACTIVE', 'QUEUED')
-                    """, (v, v))
-                    
-                    conn_wallet.commit()
+                # 2. Shift the goalposts for Active and Queued goals
+                run_query("""
+                    UPDATE custom_goals 
+                    SET target_amount = target_amount + ?, 
+                        start_amount = start_amount + ? 
+                    WHERE status IN ('ACTIVE', 'QUEUED')
+                """, (v, v))
+                
                 st.rerun()
             except Exception as e:
                 st.error(f"Error processing wallet: {e}")
@@ -244,8 +246,8 @@ def goal_dialog():
     current_equity = get_current_balance()
     
     # Check current active count
-    c.execute("SELECT COUNT(*) FROM custom_goals WHERE status = 'ACTIVE'")
-    active_count = c.fetchone()[0]
+    res = fetch_data("SELECT COUNT(*) FROM custom_goals WHERE status = 'ACTIVE'")
+    active_count = res[0][0]
     
     with st.form("goal_form"):
         st.write(f"Current Account Value: **₹{current_equity:,.2f}**")
@@ -261,32 +263,30 @@ def goal_dialog():
         
         if st.form_submit_button("Set Goal"):
             try:
-                # Determine status based on active count
                 new_status = 'ACTIVE' if active_count < 3 else 'QUEUED'
-                
-                with sqlite3.connect('trading_journal.db', check_same_thread=False) as conn_goal:
-                    conn_goal.execute("""INSERT INTO custom_goals 
-                                      (date_created, reason, target_amount, start_amount, status) 
-                                      VALUES (?, ?, ?, ?, ?)""", 
-                                      (datetime.date.today(), reason, final_target, current_equity, new_status))
-                    conn_goal.commit()
+                run_query("""INSERT INTO custom_goals 
+                             (date_created, reason, target_amount, start_amount, status) 
+                             VALUES (?, ?, ?, ?, ?)""", 
+                          (datetime.date.today(), reason, final_target, current_equity, new_status))
                 st.rerun()
             except Exception as e:
                 st.error(f"Error: {e}")
 
+
 # --- SIDEBAR ---
 st.sidebar.title("📈 TradeMaster")
 balance = get_current_balance()
-c.execute("SELECT SUM(pnl) FROM trades")
-total_pnl = c.fetchone()[0] or 0.0
 
-df_trades = pd.read_sql("SELECT * FROM trades ORDER BY date DESC", conn)
+pnl_res = fetch_data("SELECT SUM(pnl) FROM trades")
+total_pnl = pnl_res[0][0] if pnl_res[0][0] else 0.0
+
+df_trades = fetch_df("SELECT * FROM trades ORDER BY date DESC")
 
 # Use new Positive Streak function
 pos_streak = calculate_positive_streak(df_trades)
 rank, next_rank, next_thresh, progress = get_rank_data(total_pnl)
 
-# Retrieve Goals (pass df_trades instead of streak)
+# Retrieve Goals
 daily_goal_dynamic, weekly_goal_fixed, monthly_goal_fixed = manage_goals(balance, df_trades)
 
 st.sidebar.metric("Account Value", f"₹{balance:,.2f}")
@@ -294,66 +294,50 @@ st.sidebar.metric("Net Profit", f"₹{total_pnl:,.2f}")
 st.sidebar.metric("🔥 Positive Streak", f"{pos_streak} Days")
 
 st.sidebar.markdown("---")
+
 # --- CUSTOM GOAL WIDGET (Multi-Quest System) ---
 st.sidebar.subheader("🎯 Active Quests")
 
-# 1. Fetch ALL Active Goals (Limit 3 just in case)
-c.execute("SELECT id, reason, target_amount, start_amount FROM custom_goals WHERE status = 'ACTIVE' LIMIT 3")
-active_goals = c.fetchall()
+active_goals = fetch_data("SELECT id, reason, target_amount, start_amount FROM custom_goals WHERE status = 'ACTIVE' LIMIT 3")
 
 if not active_goals:
     st.sidebar.info("No active quests.")
     if st.sidebar.button("➕ Start a Quest"):
         goal_dialog()
 else:
-    # Loop through each active goal
     for goal in active_goals:
         g_id, g_reason, g_target, g_start = goal
         if g_start is None: g_start = 0.0
 
-        # Math
         total_needed = g_target - g_start
         made_so_far = balance - g_start
         prog = max(0.0, min(made_so_far / total_needed, 1.0)) if total_needed > 0 else 0
 
-        # --- COMPACT LAYOUT ---
-        # Row 1: Name + Stats (Left) | Cancel 'X' (Right)
         c1, c2 = st.sidebar.columns([5, 1])
-        
-        # Combine Name and Stats into one label to save vertical space
         c1.markdown(f"**{g_reason}** `₹{max(0, made_so_far):.0f}/₹{total_needed:.0f}`")
         
-        # The 'X' button sits tightly on the right
         if c2.button("✖", key=f"cancel_{g_id}", help="Cancel Quest"):
-            with sqlite3.connect('trading_journal.db', check_same_thread=False) as cg:
-                cg.execute("UPDATE custom_goals SET status = 'CANCELLED' WHERE id = ?", (g_id,))
-                cg.commit()
-                check_and_promote_goal()
+            run_query("UPDATE custom_goals SET status = 'CANCELLED' WHERE id = ?", (g_id,))
+            check_and_promote_goal()
             st.rerun()
 
-        # Row 2: Progress Bar (Immediately below)
         st.sidebar.progress(prog)
 
-        # Row 3: Claim Button (Only appears if complete, otherwise hidden)
         if balance >= g_target:
             if st.sidebar.button("🎉 Claim Reward", key=f"claim_{g_id}", use_container_width=True):
-                with sqlite3.connect('trading_journal.db', check_same_thread=False) as cg:
-                    cg.execute("UPDATE custom_goals SET status = 'COMPLETED' WHERE id = ?", (g_id,))
-                    cg.commit()
-                    check_and_promote_goal()
+                run_query("UPDATE custom_goals SET status = 'COMPLETED' WHERE id = ?", (g_id,))
+                check_and_promote_goal()
                 st.rerun()
         
-        # Tiny invisible spacer instead of a big line
         st.sidebar.markdown("<div style='margin-bottom: 12px'></div>", unsafe_allow_html=True)
+
 # --- BACKLOG INDICATOR ---
-# Show user if they have hidden goals waiting
-c.execute("SELECT COUNT(*) FROM custom_goals WHERE status = 'QUEUED'")
-queued_count = c.fetchone()[0]
+queued_res = fetch_data("SELECT COUNT(*) FROM custom_goals WHERE status = 'QUEUED'")
+queued_count = queued_res[0][0]
 
 if queued_count > 0:
     st.sidebar.caption(f"🗃️ **Backlog:** {queued_count} quest(s) waiting...")
 
-# Only show "Add" button if we have space OR if user wants to queue more
 if st.sidebar.button("➕ Add New Goal"):
     goal_dialog()
 
@@ -501,7 +485,7 @@ elif page == "Calendar":
     st.markdown("---")
     
     # CALENDAR WIDGET
-    df_cal = pd.read_sql("SELECT date, sum(pnl) as daily_pnl FROM trades GROUP BY date", conn)
+    df_cal = fetch_df("SELECT date, sum(pnl) as daily_pnl FROM trades GROUP BY date")
     events = []
     
     if not df_cal.empty:
@@ -532,7 +516,7 @@ elif page == "History":
            SELECT date, type, 'Adjustment', amount, '' as notes FROM balance_history 
            ORDER BY date DESC"""
     
-    df_hist = pd.read_sql(q, conn)
+    df_hist = fetch_df(q)
     def color_pnl(val): return f'color: {"#0f0" if val > 0 else "#f44"}'
     
     st.dataframe(

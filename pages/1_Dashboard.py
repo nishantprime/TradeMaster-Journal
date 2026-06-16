@@ -15,11 +15,11 @@ daily_goal_dynamic = sidebar_data["daily_goal_dynamic"]
 monthly_goal_fixed = sidebar_data["monthly_goal_fixed"]
 weekly_goal_fixed = sidebar_data["weekly_goal_fixed"]
 
-
 st.title(f"Dashboard ({rank})")
 
 today_str = datetime.date.today().strftime("%Y-%m-%d")
-today_pnl = df_trades[df_trades['date'] == today_str]['pnl'].sum()
+# Safe summation in case the dataframe is empty
+today_pnl = df_trades[df_trades['date'] == today_str]['pnl'].sum() if not df_trades.empty else 0.0
 
 c1, c2, c3 = st.columns(3)
 c1.metric("🎯 Today's Goal", f"₹{daily_goal_dynamic}")
@@ -33,34 +33,37 @@ st.markdown("---")
 
 # GRAPH
 st.subheader("Performance Graph")
-view_mode = st.radio("View", ["Current Month", "All Time"], horizontal=True)
+# Changed the radio button label to reflect the new logic
+view_mode = st.radio("View", ["Last 30 Days", "All Time"], horizontal=True)
 df_equity = get_equity_curve_data()
 
 if not df_equity.empty:
     # Create base figure
     fig = px.line(df_equity, x='date', y='equity', markers=True)
     fig.update_traces(line_color='#00f2ff', line_width=3, name="Actual Equity")
-# --- NEW CODE: STATIC GOAL LINES ---
-    if view_mode == "Current Month":
+
+# --- MODIFIED CODE: ROLLING 30-DAY GOAL LINES & VIEWPORT ---
+    if view_mode == "Last 30 Days":
         today = datetime.date.today()
         
-        # 1. Calculate Monthly Target (Static from 1st of Month)
-        start_month_date = pd.Timestamp(today.replace(day=1))
-        # Find equity on or before the 1st
-        mask_m = df_equity['date'] <= start_month_date
+        # 1. Calculate 30-Day Target (Dynamic Rolling Anchor)
+        # Using timedelta to shift the vector exactly 30 days backward
+        start_30_days_ago = pd.Timestamp(today - datetime.timedelta(days=30))
+        
+        mask_m = df_equity['date'] <= start_30_days_ago
         if mask_m.any():
             start_month_equity = df_equity.loc[mask_m.index[-1], 'equity']
         else:
-            # If you started trading mid-month, use first available data
+            # Fallback if less than 30 days of trading history exists
             start_month_equity = df_equity.iloc[0]['equity']
         
         m_target_level = start_month_equity + monthly_goal_fixed
         
-        fig.add_hline(y=m_target_level, line_dash="dash", line_color="#ab47bc", # Purple
-                      annotation_text=f"Monthly Goal Target (₹{int(m_target_level)})", 
+        fig.add_hline(y=m_target_level, line_dash="dash", line_color="#ab47bc", 
+                      annotation_text=f"30-Day Target (₹{int(m_target_level)})", 
                       annotation_position="top left")
 
-        # 2. Calculate Weekly Target (Static from Monday)
+        # 2. Calculate Weekly Target (Remains static from Monday)
         start_week_date = pd.Timestamp(today - datetime.timedelta(days=today.weekday()))
         mask_w = df_equity['date'] <= start_week_date
         if mask_w.any():
@@ -70,28 +73,27 @@ if not df_equity.empty:
 
         w_target_level = start_week_equity + weekly_goal_fixed
 
-        fig.add_hline(y=w_target_level, line_dash="dash", line_color="#ffa726", # Orange
+        fig.add_hline(y=w_target_level, line_dash="dash", line_color="#ffa726", 
                       annotation_text=f"Weekly Goal Target (₹{int(w_target_level)})", 
                       annotation_position="bottom left")
-    # PROJECTION LINE LOGIC
-    if view_mode == "Current Month":
-        today = datetime.date.today()
+
+        # 3. PROJECTION LINE LOGIC (Refactored for Rolling View)
         last_actual_date = df_equity.iloc[-1]['date']
         last_actual_equity = df_equity.iloc[-1]['equity']
         
-        # Find end of month
-        next_month = today.replace(day=28) + datetime.timedelta(days=4)
-        end_of_month = next_month - datetime.timedelta(days=next_month.day)
-        
-        # 2. Start projection from the day AFTER the last trade
+        # Start projection from the day AFTER the last trade
         start_proj = last_actual_date + datetime.timedelta(days=1)
-        future_dates = pd.bdate_range(start=start_proj, end=end_of_month)
+        # Shift the end vector 10 calendar days forward (approx 7 business days)
+        end_proj = start_proj + datetime.timedelta(days=10) 
+        
+        # Generate strict business day frequencies (bdate_range)
+        future_dates = pd.bdate_range(start=start_proj, end=end_proj)
         
         if not future_dates.empty:
-            # Calculate projected growth
+            # Compute expected equity array sequentially
             projected_values = [last_actual_equity + (daily_goal_dynamic * (i+1)) for i in range(len(future_dates))]
             
-            # 3. Anchor the line exactly at the last actual point
+            # Anchor the arrays to the last known coordinate point to ensure trace continuity
             proj_dates = [last_actual_date] + future_dates.tolist()
             proj_vals = [last_actual_equity] + projected_values
             
@@ -99,13 +101,13 @@ if not df_equity.empty:
                 x=proj_dates, 
                 y=proj_vals, 
                 mode='lines', 
-                name='Expected (If Goal Hit)',
+                name='Expected Trajectory',
                 line=dict(color='gray', width=2, dash='dash')
             ))
 
-        # Set X-Axis Range
-        start_view = today.replace(day=1)
-        fig.update_xaxes(range=[start_view, end_of_month])
+        # 4. Set X-Axis Range
+        # Clips the render window to [T-30, Last Trade + 10 Days]
+        fig.update_xaxes(range=[start_30_days_ago, end_proj])
         
     fig.update_layout(
         height=500,
@@ -114,7 +116,7 @@ if not df_equity.empty:
         xaxis=dict(
             showgrid=False, 
             title=None,
-            # THIS COMMAND HIDES WEEKENDS
+            # THIS COMMAND HIDES WEEKENDS (Filters out Saturday/Sunday gaps in the sequence)
             rangebreaks=[dict(bounds=["sat", "mon"])] 
         ),
         yaxis=dict(showgrid=True, gridcolor='#333'),

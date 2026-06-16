@@ -1,6 +1,6 @@
 import streamlit as st
 import pandas as pd
-from utils import render_sidebar, fetch_df
+from utils import render_sidebar, fetch_df, run_query
 
 st.set_page_config(page_title="History", layout="wide")
 
